@@ -1,11 +1,38 @@
 # Dependencies for the Python fallback scanner (main.py).
 # The primary implementation is the Go binary (cmd/falcon) and needs none of these.
+#
+# Needs Python >= 3.11, which is dnspython 2.9's floor, not a choice made here.
+# Every pin below is a lower bound, chosen as the first release that carries a
+# fix this scanner is actually exposed to. Verified against OSV on 2026-11-30.
 
-# >=2.32.0 fixes CVE-2024-35195: a Session that once used verify=False kept
-# skipping certificate verification for that host on later requests.
-requests>=2.32.4
+# >=2.32.0 fixes CVE-2024-35195, which matters here specifically: a Session that
+# had once been used with verify=False kept skipping certificate verification for
+# that host on every later request, and main.py passes verify=False.
+# >=2.32.4 fixes CVE-2024-47081, .netrc credential leak via a malicious URL.
+# >=2.33.0 fixes CVE-2026-25645, predictable temp filename reused without
+# validation in extract_zipped_paths().
+requests>=2.33.0
+
 # Imported directly for HTTPAdapter/Retry, not just pulled in via requests.
-urllib3>=2.2.2
-dnspython>=2.6.1
-PyYAML>=6.0.1
+# >=2.5.0  CVE-2025-50181/50182, redirects not disabled when retries are
+#          disabled on a PoolManager — main.py configures Retry itself.
+# >=2.6.0  CVE-2025-66418, unbounded decompression chain.
+# >=2.8.0  CVE-2026-97687/97688/97689: proxy TLS settings silently overridden,
+#          an infinite loop on chunked deflate, and an unbounded chunk buffer in
+#          HTTPResponse.stream(). The last two are reachable from any host the
+#          scanner probes, so this is the floor that matters most here.
+urllib3>=2.8.0
+
+# >=2.6.1  CVE-2023-29483, the Tudoor DoS.
+# >=2.9.0  CVE-2026-114605, excessive CPU in dns.name.from_wire_parser().
+# >=2.9.2  CVE-2026-128089, a WKS record with an out-of-range service number
+#          grows the service bitmap without bound.
+dnspython>=2.9.2
+
+# Only ever called as yaml.safe_load, so the historical arbitrary-code-execution
+# advisories against yaml.load do not apply. This floor is just the first release
+# with wheels for current Python.
+PyYAML>=6.0.2
+
+# >=4.66.3 fixes CVE-2024-34062, CLI argument injection.
 tqdm>=4.66.4
