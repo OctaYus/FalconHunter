@@ -39,10 +39,15 @@ falcon -h
    cd FalconHunter
    ```  
 
-2. **Install dependencies (just run this)**:  
+2. **Install the recon tools it drives**:  
+   ```bash
+   bash install.sh
+   ```  
+
+   `requirements.txt` is only needed for the Python fallback scanner
+   (`main.py`) — the Go binary does not use it:
    ```bash
    pip install -r requirements.txt
-   bash install.sh
    ```  
 
 3. **Build the binary**:  
@@ -133,7 +138,13 @@ export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/..."
 
 ### Option B — config.yaml (Fine for local/private use)
 
-Edit `config.yaml` directly:
+Start from the shipped example — it lists every key with its default:
+
+```bash
+cp config.yaml.example config.yaml
+```
+
+Then fill in whichever transports you use:
 
 ```yaml
 telegram:
@@ -147,7 +158,7 @@ slack:
   webhook_url: "https://hooks.slack.com/services/..."
 ```
 
-> **Do not commit real tokens to git.** If you use Option B, add `config.yaml` to your `.gitignore` or keep the values empty and use env vars instead.
+> **Do not commit real tokens to git.** `config.yaml` is already in `.gitignore` — keep it that way, and prefer the env vars above on any shared machine.
 
 ### How to get your Telegram credentials
 
@@ -186,20 +197,123 @@ If you get a JSON response with `"ok":true`, it's working.
 
 Basic scan:  
 ```bash
-python3 main.py -d example_list.txt -o results.txt
+falcon -d example_list.txt -o results
 ```  
+
+Single target, no input file:  
+```bash
+falcon -s example.com -o results
+```  
+
 Need help? Run:  
 
 ```bash
-python3 main.py -h
+falcon -h
 
-options:
-  -h, --help            show this help message and exit
-  -d DOMAINS, --domains DOMAINS
-                        Path to file containing list of domains
-  -o OUTPUT, --output OUTPUT
-                        Output directory name
+  -d, --domains string    Path to file containing list of domains
+  -s, --single string     Single target domain
+  -o, --output string     Output directory name
+  -c, --config string     Path to config file (default "config.yaml")
+  -all                    Enable ALL optional modules
+  -skip string            Comma-separated modules to skip with -all
+  -subs-cnames            Collect subdomains + CNAMEs only, then exit
+  -subs-only              Alias for -subs-cnames
+  -resume                 Resume an interrupted scan
+  -max-phase-time         Wall-clock cap per tool run, e.g. 90m or 2h (default 2h, 0 = none)
+  -max-output-gb          Abort if the output directory exceeds this many GB (0 = none)
+  -check-tools            Check required/optional CLI tools and exit
 ```  
+
+### Subdomains and CNAMEs only
+
+For a recon sweep where you just want the attack surface — no crawling, no
+fuzzing, no vuln modules:
+
+```bash
+falcon -d targets.txt -o results -subs-cnames
+```
+
+It runs the same `dirs` → `subdomains` → `cnames` phases a full scan runs, then
+stops, writing:
+
+| File | Contents |
+|------|----------|
+| `hosts/subs.txt` | subdomains that resolve (after `dnsx`) |
+| `hosts/subs-all.txt` | every subdomain found, resolving or not |
+| `hosts/alive-hosts.txt` | hosts answering HTTP, from `httpx` |
+| `hosts/cnames.txt` | every CNAME hop, one `host > target` line each |
+| `summary.json` | counts |
+
+`subs-all.txt` is the one to keep for takeover hunting: `dnsx` drops exactly the
+dangling names you are looking for, and the CNAME step reads the unfiltered list.
+
+CNAMEs come from `dnsx -cname`, walked **one hop at a time**: each round's
+targets are fed back in as the next round's input, up to 5 deep. One `dnsx` pass
+reports only a chain's first hop, so walking it is what makes the middle visible
+— and the middle is where takeover fingerprints often sit.
+
+```
+www.microsoft.com > www.microsoft.com-c-3.edgekey.net
+www.microsoft.com-c-3.edgekey.net > e13678.dscb.akamaiedge.net
+```
+
+`cnfinder` is the **fallback**, used only when `dnsx` is missing. It is not run
+alongside it: measured over 19 hosts with known CNAMEs the two agreed on 8 of 9
+results, and the one disagreement was `cnfinder` reporting
+`www.microsoft.com > e13678.dscb.akamaiedge.net` — the end of the chain
+attributed to the host that was queried, which is an edge that does not exist.
+The walk returns both real edges instead, so it is complete *and* correctly
+attributed.
+
+With neither tool installed the phase logs that and skips.
+
+Because the phase names match a full scan, the two modes compose — run
+`-subs-cnames` first, then re-run without it plus `-resume` to carry straight on
+without re-enumerating.
+
+### Python fallback
+
+A Python implementation lives in `main.py` for machines without a Go
+toolchain. It takes the same `-d` / `-o` flags:
+
+```bash
+pip install -r requirements.txt
+python3 main.py -d example_list.txt -o results
+```  
+
+The Go binary is the primary implementation and the one to prefer: the Python
+fallback has no Discord or Slack notifications, no `jsluice`, `depfusion` or
+`trufflehog` stages, no self-update, and none of the resource limits below.
+
+### Scan behaviour
+
+- **Resume:** every scan records finished phases in `<output>/.scan_state.json`. Re-run the same command with `--resume` to skip them; a phase that crashed is not marked done and runs again.
+- **Parallelism:** after subdomain discovery, email/DNS checks, takeover checks and URL collection run side by side. Optional modules then run up to 4 at a time. Brute-forcers that hammer the same hosts (ffuf, dirsearch, api, 403 bypass, arjun) still run one after another. Change the limit in `config.yaml` (`python3 main.py` only):
+  ```yaml
+  max_parallel_modules: 2   # 1 = fully sequential
+  ```
+- **Resource limits:** every external tool run is capped at `-max-phase-time`
+  (default 2h), so one unresponsive target cannot stall a scan forever. A stage
+  that hits the cap is killed and its partial output kept. Set
+  `-max-output-gb` to abort the whole scan if the output directory outgrows
+  your disk — useful for `katana` on a wide scope. Both default via
+  `config.yaml`:
+  ```yaml
+  limits:
+    max_phase_time: "2h"   # 0 = no limit
+    max_output_gb: 50      # 0 = no limit
+  ```
+- **Tool logs:** each tool's raw output goes to `<output>/logs/<tool>.log`, so check there when a module finds nothing.
+
+### Tests
+
+```bash
+go test ./cmd/falcon/              # Go scanner
+python3 -m unittest discover tests # Python fallback
+```
+
+Some Go tests stub out external tools with shell scripts, so run them on
+Linux/WSL rather than native Windows.
 
 ## Contribute  
 
