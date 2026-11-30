@@ -1,7 +1,11 @@
-requests==2.31.0
-boto3==1.34.105
-botocore==1.34.105
-tqdm==4.66.4
-dnspython==2.6.1
-PyYAML==6.0.1
-flask==3.1.0
+# Dependencies for the Python fallback scanner (main.py).
+# The primary implementation is the Go binary (cmd/falcon) and needs none of these.
+
+# >=2.32.0 fixes CVE-2024-35195: a Session that once used verify=False kept
+# skipping certificate verification for that host on later requests.
+requests>=2.32.4
+# Imported directly for HTTPAdapter/Retry, not just pulled in via requests.
+urllib3>=2.2.2
+dnspython>=2.6.1
+PyYAML>=6.0.1
+tqdm>=4.66.4
