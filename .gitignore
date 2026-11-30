@@ -110,25 +110,6 @@ config.prod.yaml
 config.production.yaml
 
 ############################
-# Web UI runtime / sensitive
-############################
-web_ui/.auth_token
-web_ui/.ui.pid
-web_ui/.ui.log
-web_ui/history.json
-web_ui/notes.json
-web_ui/profiles.json
-web_ui/schedules.json
-web_ui/settings.json
-web_ui/__pycache__/
-
-# Web UI scan result directories
-web_ui/hosts/
-web_ui/urls/
-web_ui/vuln/
-web_ui/screenshots/
-
-############################
 # Logs & runtime
 ############################
 *.log
