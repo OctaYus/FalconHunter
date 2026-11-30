@@ -51,6 +51,112 @@ func logWarn(msg string)  { logger.Println("[WARN] " + msg) }
 func logDebug(msg string) { logger.Println("[DEBUG] " + msg) }
 func logError(msg string) { logger.Println("[ERROR] " + msg) }
 
+// ─── Resource limits ─────────────────────────────────────────────────────────
+//
+// The crawl/brute-force stages (subfinder, httpx, katana, waymore, paramspider,
+// aws_extractor, BadAuth0) used to run with no wall-clock cap and no bound on
+// what they wrote to disk, so one slow or huge target could stall a scan
+// indefinitely or fill the volume. Both limits below are configurable, and 0
+// restores the old unbounded behaviour.
+
+const (
+	defaultPhaseTimeout = 2 * time.Hour
+	diskCheckInterval   = 30 * time.Second
+	gib                 = 1 << 30
+)
+
+// phaseTimeout caps a single external tool invocation. 0 = no limit.
+// Set from -max-phase-time or limits.max_phase_time.
+var phaseTimeout = defaultPhaseTimeout
+
+// outputSizeCap aborts the scan once the output directory exceeds this many
+// bytes. 0 = no limit. Set from -max-output-gb or limits.max_output_gb.
+var outputSizeCap int64
+
+var errAborted = fmt.Errorf("scan aborted")
+
+var (
+	abortOnce sync.Once
+	abortCh   = make(chan struct{})
+)
+
+// abortScan kills every running external command and makes every later one a
+// no-op. Safe to call from any goroutine; only the first call has an effect.
+func abortScan(reason string) {
+	abortOnce.Do(func() {
+		logError(red("(!) Aborting scan: " + reason))
+		close(abortCh)
+	})
+}
+
+// aborted reports whether abortScan has been called.
+func aborted() bool {
+	select {
+	case <-abortCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitOrKill blocks until cmd finishes, the timeout expires, or the scan is
+// aborted, killing the process in the latter two cases. A timeout of 0 waits
+// forever (nil channels block), so it stays opt-out. It always drains done so
+// callers can safely read any output buffers afterwards.
+func waitOrKill(cmd *exec.Cmd, done <-chan error, timeout time.Duration) error {
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		timeoutCh = t.C
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-timeoutCh:
+		_ = cmd.Process.Kill()
+		<-done
+		return fmt.Errorf("timed out after %s", timeout)
+	case <-abortCh:
+		_ = cmd.Process.Kill()
+		<-done
+		return errAborted
+	}
+}
+
+// dirSize totals every regular file under root. Walk errors are ignored: a
+// partial total is still a usable lower bound for the cap check.
+func dirSize(root string) int64 {
+	var total int64
+	filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info != nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// watchOutputSize aborts the scan if outputDir grows past outputSizeCap.
+func watchOutputSize(outputDir string) {
+	if outputSizeCap <= 0 {
+		return
+	}
+	for {
+		select {
+		case <-abortCh:
+			return
+		case <-time.After(diskCheckInterval):
+			if n := dirSize(outputDir); n > outputSizeCap {
+				abortScan(fmt.Sprintf(
+					"output directory reached %.1f GB (limit %.1f GB) — narrow the scope or raise -max-output-gb",
+					float64(n)/gib, float64(outputSizeCap)/gib))
+				return
+			}
+		}
+	}
+}
+
 // ─── Banner ───────────────────────────────────────────────────────────────────
 
 const banner = colorGreen + `
@@ -149,6 +255,31 @@ func readLines(path string) ([]string, error) {
 	return out, sc.Err()
 }
 
+// normalizeDomains returns bare, unique hostnames from user input (tolerates
+// URLs, ports, wildcards and # comments).
+func normalizeDomains(lines []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		host := fields[0]
+		if u, err := url.Parse(host); err == nil && u.Host != "" {
+			host = u.Host
+		}
+		host = strings.SplitN(host, "/", 2)[0]
+		host = strings.SplitN(host, ":", 2)[0]
+		host = strings.TrimLeft(strings.ToLower(host), "*.")
+		if host != "" && !seen[host] {
+			seen[host] = true
+			out = append(out, host)
+		}
+	}
+	return out
+}
+
 // runAnew pipes data to `anew <dest>` so only new lines are appended.
 func runAnew(dest string, data []byte) {
 	cmd := exec.Command("anew", dest)
@@ -160,10 +291,14 @@ func runAnew(dest string, data []byte) {
 
 // run executes a command, returns (stdout, stderr, error).
 func run(timeout time.Duration, name string, args ...string) ([]byte, []byte, error) {
+	if aborted() {
+		return nil, nil, errAborted
+	}
 	cmd := exec.Command(name, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	cmd.WaitDelay = 10 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
@@ -171,26 +306,22 @@ func run(timeout time.Duration, name string, args ...string) ([]byte, []byte, er
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
-	if timeout > 0 {
-		select {
-		case err := <-done:
-			return stdout.Bytes(), stderr.Bytes(), err
-		case <-time.After(timeout):
-			_ = cmd.Process.Kill()
-			return stdout.Bytes(), stderr.Bytes(), fmt.Errorf("timed out after %s", timeout)
-		}
-	}
-	err := <-done
+	// waitOrKill drains done before returning, so the buffers are complete.
+	err := waitOrKill(cmd, done, timeout)
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
 // runWithStdin like run but accepts stdin data.
 func runWithStdin(timeout time.Duration, stdin []byte, name string, args ...string) ([]byte, []byte, error) {
+	if aborted() {
+		return nil, nil, errAborted
+	}
 	cmd := exec.Command(name, args...)
 	cmd.Stdin = bytes.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	cmd.WaitDelay = 10 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
@@ -198,21 +329,16 @@ func runWithStdin(timeout time.Duration, stdin []byte, name string, args ...stri
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
-	if timeout > 0 {
-		select {
-		case err := <-done:
-			return stdout.Bytes(), stderr.Bytes(), err
-		case <-time.After(timeout):
-			_ = cmd.Process.Kill()
-			return stdout.Bytes(), stderr.Bytes(), fmt.Errorf("timed out after %s", timeout)
-		}
-	}
-	err := <-done
+	// waitOrKill drains done before returning, so the buffers are complete.
+	err := waitOrKill(cmd, done, timeout)
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
 // runInherit runs a command with inherited stdout/stderr (shows live output).
 func runInherit(timeout time.Duration, name string, args ...string) error {
+	if aborted() {
+		return errAborted
+	}
 	cmd := exec.Command(name, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -223,16 +349,7 @@ func runInherit(timeout time.Duration, name string, args ...string) error {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
-	if timeout > 0 {
-		select {
-		case err := <-done:
-			return err
-		case <-time.After(timeout):
-			_ = cmd.Process.Kill()
-			return fmt.Errorf("timed out after %s", timeout)
-		}
-	}
-	return <-done
+	return waitOrKill(cmd, done, timeout)
 }
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -272,6 +389,10 @@ type Config struct {
 	ApiDiscovery struct {
 		Wordlist string `yaml:"wordlist"`
 	} `yaml:"api_discovery"`
+	Limits struct {
+		MaxPhaseTime string  `yaml:"max_phase_time"`
+		MaxOutputGB  float64 `yaml:"max_output_gb"`
+	} `yaml:"limits"`
 }
 
 func loadConfig(path string) Config {
@@ -307,10 +428,16 @@ type ScanState struct {
 	state map[string]bool
 }
 
-func newScanState(outputDir string) *ScanState {
+// newScanState always records progress, so any interrupted scan can be
+// continued; previous progress is only loaded when resume is set.
+func newScanState(outputDir string, resume bool) *ScanState {
 	s := &ScanState{
 		path:  filepath.Join(outputDir, ".scan_state.json"),
 		state: make(map[string]bool),
+	}
+	if !resume {
+		_ = os.WriteFile(s.path, []byte("{}"), 0644)
+		return s
 	}
 	data, err := os.ReadFile(s.path)
 	if err == nil {
@@ -363,7 +490,8 @@ func makeDirectories(outputFile string) {
 	}
 	for _, fn := range hostsFiles {
 		p := filepath.Join(outputFile, "hosts", fn)
-		if f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644); err == nil {
+		// No O_TRUNC: create missing files without wiping earlier results.
+		if f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0644); err == nil {
 			f.Close()
 		}
 		logInfo(skyBlue("[+] " + fn + " File successfully created"))
@@ -377,7 +505,8 @@ func makeDirectories(outputFile string) {
 	}
 	for _, fn := range urlsFiles {
 		p := filepath.Join(outputFile, "urls", fn)
-		if f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644); err == nil {
+		// No O_TRUNC: create missing files without wiping earlier results.
+		if f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0644); err == nil {
 			f.Close()
 		}
 		logInfo(skyBlue("[+] " + fn + " File successfully created"))
@@ -385,8 +514,7 @@ func makeDirectories(outputFile string) {
 
 	vulnFiles := []string{
 		"nuclei-output.txt", "nuclei-dast-output.txt", "ffuf-output.txt",
-		"xss.txt", "lfi.txt", "ssrf.txt", "sqli.txt", "ssti.txt",
-		"js-findings.txt", "missing-dmarc.json", "takeovers.json",
+		"missing-dmarc.json", "takeovers.json",
 		"aws_vuln_bucket.txt", "lfi-urls.txt", "lfi-subs.txt",
 		"cors.txt", "crlf.txt", "403-bypass.txt", "api-endpoints.txt",
 		"dirsearch-output.txt", "dalfox-xss.txt", "open-redirects.txt",
@@ -394,7 +522,8 @@ func makeDirectories(outputFile string) {
 	}
 	for _, fn := range vulnFiles {
 		p := filepath.Join(outputFile, "vuln", fn)
-		if f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644); err == nil {
+		// No O_TRUNC: create missing files without wiping earlier results.
+		if f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0644); err == nil {
 			f.Close()
 		}
 		logInfo(skyBlue("[+] " + fn + " File successfully created"))
@@ -595,8 +724,8 @@ func checkTools() bool {
 		"nuclei", "s3scanner", "aws_extractor", "ffuf",
 		"corsy", "crlfuzz", "dirsearch", "bypass-403", "kr",
 		"dalfox", "openredirex", "paramspider", "secretfinder",
-		"trufflehog", "gitleaks", "amass", "dnsx", "waymore",
-		"wafw00f", "gowitness", "arjun", "qsreplace",
+		"trufflehog", "amass", "dnsx", "waymore",
+		"wafw00f", "gowitness", "arjun",
 	}
 
 	fmt.Println("\n=== Required Tools ===")
@@ -643,10 +772,12 @@ type SubdomainsCollector struct {
 
 func (sc *SubdomainsCollector) subfinderSubs() {
 	output := filepath.Join(sc.outputFile, "hosts", "subs.txt")
+	allSubs := filepath.Join(sc.outputFile, "hosts", "subs-all.txt")
+	os.Remove(allSubs)
 
 	// subfinder
 	logInfo(green("(+) Subdomain enumeration (subfinder)"))
-	if err := runInherit(0, "subfinder", "-dL", sc.domains, "-all", "-o", output); err != nil {
+	if err := runInherit(phaseTimeout, "subfinder", "-dL", sc.domains, "-all", "-o", output); err != nil {
 		logWarn(red("(-) subfinder: " + err.Error()))
 	}
 
@@ -658,17 +789,14 @@ func (sc *SubdomainsCollector) subfinderSubs() {
 			tmp.Close()
 			// amass uses -df (domains file); -dL is a subfinder flag and makes
 			// amass abort with "flag provided but not defined: -dL".
-			stdout, stderr, err := run(10*time.Minute, "amass", "enum", "-passive",
+			_, stderr, err := run(10*time.Minute, "amass", "enum", "-passive",
 				"-nocolor", "-df", sc.domains, "-o", tmp.Name())
 			if err != nil {
 				if len(stderr) > 0 {
 					logDebug("amass stderr: " + string(stderr))
 				}
-				if !strings.Contains(err.Error(), "timed out") {
-					logWarn(red("(-) amass timed out"))
-				}
+				logWarn(red("(-) amass: " + err.Error()))
 			}
-			_ = stdout
 			data, err := os.ReadFile(tmp.Name())
 			if err == nil && len(bytes.TrimSpace(data)) > 0 {
 				runAnew(output, data)
@@ -677,17 +805,38 @@ func (sc *SubdomainsCollector) subfinderSubs() {
 		}
 	}
 
+	// Snapshot the unfiltered list before any resolution filtering, whatever
+	// dnsx does next. Dangling CNAMEs never resolve, so dnsx drops exactly the
+	// subdomains the takeover checks want — takeoverInput() reads subs-all.txt
+	// for that reason, so it has to exist even when dnsx resolves nothing.
+	found := countLines(output)
+	if found > 0 {
+		if all, err := os.ReadFile(output); err == nil {
+			_ = os.WriteFile(allSubs, all, 0644)
+		}
+	}
+
 	// dnsx
 	if toolInPath("dnsx") && fileExistsNonEmpty(output) {
-		logInfo(green("(+) DNS resolution with dnsx"))
+		logInfo(green(fmt.Sprintf("(+) DNS resolution with dnsx (%d subdomains)", found)))
 		resolved := filepath.Join(sc.outputFile, "hosts", "subs-resolved.txt")
-		_, _, err := run(10*time.Minute, findGoBin("dnsx"), "-l", output, "-o", resolved, "-silent")
+		_, _, err := run(phaseTimeout, findGoBin("dnsx"), "-l", output, "-o", resolved, "-silent")
 		if err != nil {
-			logWarn(red("(-) dnsx: " + err.Error()))
-		} else if fileExistsNonEmpty(resolved) {
+			// Fall through rather than return: dnsx writes incrementally, so a
+			// timeout still leaves usable output, same as every other stage.
+			logWarn(red("(-) dnsx: " + err.Error() + " (keeping partial output)"))
+		}
+		if fileExistsNonEmpty(resolved) {
 			data, _ := os.ReadFile(resolved)
 			_ = os.WriteFile(output, data, 0644)
-			logInfo(green("(+) dnsx resolved subs saved to " + output))
+			logInfo(green(fmt.Sprintf("(+) dnsx resolved %d of %d subdomains → %s",
+				countLines(output), found, output)))
+		} else {
+			// Never hand a raw passive list to the probing stages without saying
+			// so: passive sources return plenty of names that never existed.
+			logWarn(red(fmt.Sprintf(
+				"(!) dnsx resolved 0 of %d subdomains — keeping the unfiltered list, "+
+					"so later stages will probe all %d", found, found)))
 		}
 	}
 }
@@ -699,7 +848,7 @@ func (sc *SubdomainsCollector) probe() {
 
 	logInfo(green("(+) Probing alive hosts"))
 	httpxBin := findGoBin("httpx")
-	if err := runInherit(0, httpxBin,
+	if err := runInherit(phaseTimeout, httpxBin,
 		"-list", subdomainsFile,
 		"-sc", "-title", "-fr", "-tech-detect",
 		"-ip", "-cname", "-cdn", "-favicon",
@@ -771,54 +920,52 @@ func dnsQuery(name string, qtype uint16, timeout time.Duration) ([]dns.RR, error
 	return nil, fmt.Errorf("no DNS response for %s", name)
 }
 
-func checkSPF(domain string) bool {
-	answers, err := dnsQuery(domain, dns.TypeTXT, 3*time.Second)
+// txtRecords returns the TXT records for name; a record split into several
+// quoted strings is joined back together.
+func txtRecords(name string, timeout time.Duration) []string {
+	answers, err := dnsQuery(name, dns.TypeTXT, timeout)
 	if err != nil {
-		return false
+		return nil
 	}
+	var out []string
 	for _, rr := range answers {
 		if txt, ok := rr.(*dns.TXT); ok {
-			for _, s := range txt.Txt {
-				if strings.HasPrefix(s, "v=spf1") {
-					return true
-				}
-			}
+			out = append(out, strings.Join(txt.Txt, ""))
+		}
+	}
+	return out
+}
+
+func checkSPF(domain string) bool {
+	for _, t := range txtRecords(domain, 3*time.Second) {
+		if strings.HasPrefix(strings.ToLower(t), "v=spf1") {
+			return true
 		}
 	}
 	return false
 }
 
-func checkDMARC(domain string) bool {
-	answers, err := dnsQuery("_dmarc."+domain, dns.TypeTXT, 3*time.Second)
-	if err != nil {
-		return false
-	}
-	for _, rr := range answers {
-		if txt, ok := rr.(*dns.TXT); ok {
-			for _, s := range txt.Txt {
-				if strings.HasPrefix(s, "v=DMARC1") {
-					return true
-				}
+var dmarcPolicyRe = regexp.MustCompile(`(?i)(?:^|;)\s*p\s*=\s*(\w+)`)
+
+// checkDMARC returns the DMARC policy (none/quarantine/reject), or "" when
+// there is no DMARC record.
+func checkDMARC(domain string) string {
+	for _, t := range txtRecords("_dmarc."+domain, 3*time.Second) {
+		if strings.HasPrefix(strings.ToLower(t), "v=dmarc1") {
+			if m := dmarcPolicyRe.FindStringSubmatch(t); m != nil {
+				return strings.ToLower(m[1])
 			}
+			return "none"
 		}
 	}
-	return false
+	return ""
 }
 
 func checkDKIM(domain string) string {
 	for _, sel := range dkimSelectors {
-		name := sel + "._domainkey." + domain
-		answers, err := dnsQuery(name, dns.TypeTXT, 2*time.Second)
-		if err != nil {
-			continue
-		}
-		for _, rr := range answers {
-			if txt, ok := rr.(*dns.TXT); ok {
-				for _, s := range txt.Txt {
-					if strings.Contains(s, "v=DKIM1") {
-						return sel
-					}
-				}
+		for _, t := range txtRecords(sel+"._domainkey."+domain, 2*time.Second) {
+			if strings.Contains(t, "v=DKIM1") {
+				return sel
 			}
 		}
 	}
@@ -875,12 +1022,13 @@ func checkZoneTransfer(domains []string, outputFile string) {
 }
 
 type dmarcResult struct {
-	Domain       string `json:"domain"`
-	SPFValid     bool   `json:"spf_valid"`
-	DMARCValid   bool   `json:"dmarc_valid"`
-	DKIMValid    bool   `json:"dkim_valid"`
-	DKIMSelector string `json:"dkim_selector"`
-	Status       string `json:"status"`
+	Domain       string  `json:"domain"`
+	SPFValid     bool    `json:"spf_valid"`
+	DMARCValid   bool    `json:"dmarc_valid"`
+	DMARCPolicy  *string `json:"dmarc_policy"`
+	DKIMValid    bool    `json:"dkim_valid"`
+	DKIMSelector string  `json:"dkim_selector"`
+	Status       string  `json:"status"`
 }
 
 func validateDomains(domainsFile, outputFile string) {
@@ -895,26 +1043,37 @@ func validateDomains(domainsFile, outputFile string) {
 	var results []dmarcResult
 	for _, domain := range lines {
 		spf := checkSPF(domain)
-		dmarc := checkDMARC(domain)
+		policy := checkDMARC(domain)
 		dkim := checkDKIM(domain)
 
+		// p=none only monitors; spoofed mail is still delivered. DKIM selectors
+		// can't be enumerated, so a miss on common guesses isn't counted.
+		dmarcOK := policy == "quarantine" || policy == "reject"
 		status := "Valid"
-		if !spf || !dmarc || dkim == "" {
+		if !spf || !dmarcOK {
 			status = "Vulnerable"
-			var missing []string
-			if !spf {
-				missing = append(missing, "SPF")
-			}
-			if !dmarc {
-				missing = append(missing, "DMARC")
-			}
-			if dkim == "" {
-				missing = append(missing, "DKIM")
-			}
-			logInfo(red(fmt.Sprintf("(-) %s missing: %s", domain, strings.Join(missing, ", "))))
+		}
+		var issues []string
+		if !spf {
+			issues = append(issues, "SPF missing")
+		}
+		if policy == "" {
+			issues = append(issues, "DMARC missing")
+		} else if !dmarcOK {
+			issues = append(issues, "DMARC p="+policy)
+		}
+		if dkim == "" {
+			issues = append(issues, "DKIM not found on common selectors")
+		}
+		if len(issues) > 0 {
+			logInfo(red(fmt.Sprintf("(-) %s: %s", domain, strings.Join(issues, ", "))))
+		}
+		var policyPtr *string
+		if policy != "" {
+			policyPtr = &policy
 		}
 		results = append(results, dmarcResult{
-			Domain: domain, SPFValid: spf, DMARCValid: dmarc,
+			Domain: domain, SPFValid: spf, DMARCValid: dmarcOK, DMARCPolicy: policyPtr,
 			DKIMValid: dkim != "", DKIMSelector: dkim, Status: status,
 		})
 	}
@@ -941,37 +1100,256 @@ type takeoverEntry struct {
 	Tool      string `json:"tool"`
 }
 
+// takeoverInput prefers the unfiltered subdomain list (see subfinderSubs).
+func takeoverInput(outputFile string) string {
+	if all := filepath.Join(outputFile, "hosts", "subs-all.txt"); fileExistsNonEmpty(all) {
+		return all
+	}
+	return filepath.Join(outputFile, "hosts", "subs.txt")
+}
+
+// cnameLine renders the one format cnames.txt is allowed to hold:
+// "<host> > <target>", which is what cnfinder emits and what bucketsCLI parses
+// (strings.Fields, parts[2] == target). Keep both ends in step if you change it.
+// Returns false for a self-reference, which is how a resolver reports "no CNAME".
+func cnameLine(host, target string) (string, bool) {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	target = strings.TrimSuffix(strings.TrimSpace(target), ".")
+	if host == "" || target == "" || strings.EqualFold(host, target) {
+		return "", false
+	}
+	return host + " > " + target, true
+}
+
 func getCNAME(outputFile string) {
-	subsFile := filepath.Join(outputFile, "hosts", "subs.txt")
+	subsFile := takeoverInput(outputFile)
 	out := filepath.Join(outputFile, "hosts", "cnames.txt")
 
 	if !fileExistsNonEmpty(subsFile) {
 		logWarn(red("(-) No subdomains file or empty, skipping CNAME"))
 		return
 	}
-	logInfo(green("(+) CNAME analysis for possible takeovers"))
-	stdout, stderr, err := run(5*time.Minute, "cnfinder", "-l", subsFile, "-o", out)
-	_ = stdout
-	if err != nil {
-		logWarn(red("(-) cnfinder: " + err.Error()))
-		if len(stderr) > 0 {
-			logDebug("cnfinder stderr: " + string(stderr))
+	logInfo(green(fmt.Sprintf("(+) CNAME analysis for possible takeovers (%d hosts)",
+		countLines(subsFile))))
+
+	// Drop a previous run's file up front, for the reason testTakeover does the
+	// same: a stale list would feed bucketsCLI targets this scan never saw.
+	_ = os.Remove(out)
+
+	// Results from either source are merged by rendered line, so a host both
+	// tools resolve is written once.
+	seen := map[string]struct{}{}
+
+	// dnsx with a chain walk is the primary source, and is a strict improvement
+	// on cnfinder rather than a peer. Measured over 19 hosts with known CNAMEs,
+	// the two agreed on 8 of 9 results; the one they disagreed on shows why:
+	//
+	//   cnfinder:  www.microsoft.com > e13678.dscb.akamaiedge.net
+	//   walk:      www.microsoft.com > www.microsoft.com-c-3.edgekey.net
+	//              www.microsoft.com-c-3.edgekey.net > e13678.dscb.akamaiedge.net
+	//
+	// cnfinder reports the last hop net.LookupCNAME returned but attributes it to
+	// the host that was queried, which for a chain is an edge that does not
+	// exist. The walk returns both real edges instead, so it is both complete and
+	// correctly attributed — and takeover fingerprints key on the service, which
+	// differs per hop.
+	//
+	// Suspected but NOT verified: cnfinder also discards a dangling CNAME, since
+	// it skips on net.DNSError.IsNotFound and the target of a dangling chain is
+	// NXDOMAIN. Needs a live dangling host to confirm — see cname_test.go.
+	if toolInPath("dnsx") {
+		hosts, err := readLines(subsFile)
+		if err != nil {
+			logWarn(red("(-) Reading " + subsFile + ": " + err.Error()))
+		} else {
+			dnsxCNAMEChain(hosts, seen)
+			logInfo(green(fmt.Sprintf("(+) dnsx -cname chain: %d CNAMEs", len(seen))))
 		}
+	}
+
+	// cnfinder is the fallback for a box without dnsx. It is not run alongside
+	// dnsx: it would add nothing the walk missed, cost a second pass over the
+	// whole list, and reintroduce the misattributed chain edge above.
+	if len(seen) == 0 {
+		if !toolInPath("cnfinder") {
+			logWarn(red("(-) No CNAME source available: install dnsx, " +
+				"or go install github.com/OctaYus/cnfinder@latest"))
+			return
+		}
+		logInfo(skyBlue("(-) Falling back to cnfinder"))
+		// -t 50 matches aws_extractor: at the default NumCPU workers and a 5s
+		// per-query timeout, a 37k list can outlast the phase cap on its own.
+		if _, stderr, err := run(phaseTimeout, findGoBin("cnfinder"),
+			"-l", subsFile, "-o", out, "-t", "50"); err != nil {
+			// Fall through rather than return: cnfinder writes incrementally, so
+			// a timeout still leaves a usable partial list.
+			logWarn(red("(-) cnfinder: " + err.Error() + " (keeping partial output)"))
+			if len(stderr) > 0 {
+				logDebug("cnfinder stderr: " + string(stderr))
+			}
+		}
+		if lines, err := readLines(out); err == nil {
+			for _, l := range lines {
+				if parts := strings.Fields(l); len(parts) >= 3 {
+					if key, ok := cnameLine(parts[0], parts[2]); ok {
+						seen[key] = struct{}{}
+					}
+				}
+			}
+		}
+		logInfo(green(fmt.Sprintf("(+) cnfinder: %d CNAMEs", len(seen))))
+	}
+
+	if len(seen) == 0 {
+		logInfo(skyBlue("(-) No CNAME records found"))
 		return
 	}
-	if lines, err := readLines(out); err == nil {
-		logInfo(green(fmt.Sprintf("(+) Found total of: %d CNAME", len(lines))))
+
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if err := os.WriteFile(out, []byte(strings.Join(keys, "\n")+"\n"), 0644); err != nil {
+		logWarn(red("(-) Writing cnames.txt: " + err.Error()))
+		return
+	}
+	logInfo(green(fmt.Sprintf("(+) Found total of: %d CNAME → %s", len(keys), out)))
+}
+
+// maxCNAMEDepth bounds the chain walk. Five is past any real CDN stack and keeps
+// a CNAME loop from costing more than five rounds even though queried already
+// breaks one.
+const maxCNAMEDepth = 5
+
+// Indirected so the chain walk's loop, depth cap and dedupe can be tested
+// without a resolver. Production always points at dnsxCNAMEs.
+var dnsxCNAMEsFn = dnsxCNAMEs
+
+// dnsxCNAMEChain walks CNAME chains by feeding each round's targets back into
+// dnsx as the next round's input.
+//
+// One dnsx pass reports only a chain's first hop, so it sees
+// "www.microsoft.com > ...edgekey.net" and stops; cnfinder reports only the last
+// hop it was given. Iterating recovers every hop in between, which is the half
+// neither tool returns — and it reuses dnsx's concurrency, retries and resolver
+// list instead of hand-rolling a resolver here.
+func dnsxCNAMEChain(hosts []string, seen map[string]struct{}) {
+	queried := make(map[string]struct{}, len(hosts))
+	frontier := hosts
+
+	for depth := 0; depth < maxCNAMEDepth && len(frontier) > 0; depth++ {
+		if aborted() {
+			return
+		}
+		// Mark before querying so a chain that loops back cannot requeue a host.
+		for _, h := range frontier {
+			queried[strings.ToLower(strings.TrimSuffix(h, "."))] = struct{}{}
+		}
+
+		tmp, err := os.CreateTemp("", "falcon-cname-*.txt")
+		if err != nil {
+			logWarn(red("(-) dnsx chain: " + err.Error()))
+			return
+		}
+		listFile := tmp.Name()
+		_, werr := tmp.WriteString(strings.Join(frontier, "\n") + "\n")
+		closeErr := tmp.Close()
+		if werr != nil || closeErr != nil {
+			os.Remove(listFile)
+			logWarn(red("(-) dnsx chain: writing host list failed"))
+			return
+		}
+
+		before := len(seen)
+		targets := dnsxCNAMEsFn(listFile, seen)
+		os.Remove(listFile)
+
+		if len(seen) == before {
+			return // this round added no hop, so the chain ends here
+		}
+		if depth > 0 {
+			logInfo(green(fmt.Sprintf("(+) dnsx -cname depth %d: +%d hops",
+				depth+1, len(seen)-before)))
+		}
+
+		next := make([]string, 0, len(targets))
+		for _, t := range targets {
+			key := strings.ToLower(strings.TrimSuffix(t, "."))
+			if _, done := queried[key]; done {
+				continue
+			}
+			queried[key] = struct{}{} // also dedupes within this batch
+			next = append(next, t)
+		}
+		frontier = next
 	}
 }
 
+// dnsxCNAMEs adds every CNAME hop dnsx reports for subsFile into seen, and
+// returns the hop targets so a caller can resolve them in turn.
+func dnsxCNAMEs(subsFile string, seen map[string]struct{}) []string {
+	stdout, stderr, err := run(phaseTimeout, findGoBin("dnsx"),
+		"-l", subsFile, "-cname", "-json", "-silent")
+	if err != nil {
+		// Same reasoning as above: parse whatever arrived before the failure.
+		logWarn(red("(-) dnsx -cname: " + err.Error() + " (keeping partial output)"))
+		if len(stderr) > 0 {
+			logDebug("dnsx stderr: " + string(stderr))
+		}
+	}
+	return parseDNSXCNAMEs(stdout, seen)
+}
+
+// parseDNSXCNAMEs reads dnsx's JSONL output, one record per line, adds every
+// CNAME hop into seen, and returns the hop targets. Non-JSON lines (a banner, a
+// partial trailing write from a killed process) are skipped rather than failing
+// the batch.
+func parseDNSXCNAMEs(data []byte, seen map[string]struct{}) []string {
+	var targets []string
+	dedupe := map[string]struct{}{}
+
+	scn := bufio.NewScanner(bytes.NewReader(data))
+	scn.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scn.Scan() {
+		line := strings.TrimSpace(scn.Text())
+		if line == "" || line[0] != '{' {
+			continue
+		}
+		var rec struct {
+			Host  string   `json:"host"`
+			CNAME []string `json:"cname"`
+		}
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		for _, target := range rec.CNAME {
+			key, ok := cnameLine(rec.Host, target)
+			if !ok {
+				continue
+			}
+			seen[key] = struct{}{}
+
+			t := strings.TrimSuffix(strings.TrimSpace(target), ".")
+			if _, dup := dedupe[strings.ToLower(t)]; dup {
+				continue
+			}
+			dedupe[strings.ToLower(t)] = struct{}{}
+			targets = append(targets, t)
+		}
+	}
+	return targets
+}
+
 func testTakeover(outputFile string) {
-	subsFile := filepath.Join(outputFile, "hosts", "subs.txt")
+	subsFile := takeoverInput(outputFile)
 	nucleiOut := filepath.Join(outputFile, "vuln", "takeovers-nuclei.txt")
 
 	if !fileExistsNonEmpty(subsFile) {
 		logDebug("No subdomains file for takeover tests, skipping")
 		return
 	}
+	os.Remove(nucleiOut) // never report a previous run's results
 	logInfo(green("(+) Running nuclei takeover templates"))
 	absPath, _ := filepath.Abs(subsFile)
 	_, stderr, err := run(15*time.Minute, findGoBin("nuclei"),
@@ -1030,7 +1408,7 @@ func runAuth0(domainsFile, outputFile, email string) {
 	outDir := filepath.Join(outputFile, "hosts", "auth0")
 	os.MkdirAll(outDir, 0755)
 	logInfo(green("(+) Testing for Auth0 self account signup"))
-	if err := runInherit(0, "BadAuth0", "-l", hostsFile, "-o", outDir, "-e", email); err != nil {
+	if err := runInherit(phaseTimeout, "BadAuth0", "-l", hostsFile, "-o", outDir, "-e", email); err != nil {
 		logWarn(red("(-) BadAuth0: " + err.Error()))
 	}
 }
@@ -1080,14 +1458,14 @@ func bucketsCLI(outputFile string) {
 
 func awsExtractor(outputFile string) {
 	urlsFile := filepath.Join(outputFile, "urls", "all-urls.txt")
-	outFile := filepath.Join(outputFile, "urls", "aws_vuln_bucket.txt")
+	outFile := filepath.Join(outputFile, "vuln", "aws-extractor.txt")
 
 	if !fileExistsNonEmpty(urlsFile) {
 		logWarn(red("(-) No URLs file for aws_extractor, skipping"))
 		return
 	}
-	logInfo(green("(+) Running aws_extractor (no timeout, 50 workers)"))
-	if err := runInherit(0, "aws_extractor", "-u", urlsFile, "-test-takeover", "-w", "50", "-o", outFile); err != nil {
+	logInfo(green("(+) Running aws_extractor (50 workers)"))
+	if err := runInherit(phaseTimeout, "aws_extractor", "-u", urlsFile, "-test-takeover", "-w", "50", "-o", outFile); err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			logWarn(red("(-) aws_extractor not found in PATH"))
 		} else {
@@ -1234,7 +1612,7 @@ func filterURLsByRegex(urlsFile string, patternStr string, destFile string) {
 	if !fileExistsNonEmpty(urlsFile) {
 		return
 	}
-	re, err := regexp.Compile(patternStr)
+	re, err := regexp.Compile("(?i)" + patternStr)
 	if err != nil {
 		return
 	}
@@ -1248,16 +1626,15 @@ func filterURLsByRegex(urlsFile string, patternStr string, destFile string) {
 	seen := make(map[string]bool)
 	var unique []string
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		line := sc.Text()
-		if re.MatchString(line) {
-			// strip query string for doc/js collection
-			stripped := strings.SplitN(line, "?", 2)[0]
-			stripped = strings.TrimSpace(stripped)
-			if stripped != "" && !seen[stripped] {
-				seen[stripped] = true
-				unique = append(unique, stripped)
-			}
+		// Match the path only, so query values like ?next=a.pdf don't count.
+		base := strings.TrimSpace(sc.Text())
+		base = strings.SplitN(base, "#", 2)[0]
+		base = strings.SplitN(base, "?", 2)[0]
+		if base != "" && re.MatchString(base) && !seen[base] {
+			seen[base] = true
+			unique = append(unique, base)
 		}
 	}
 	sort.Strings(unique)
@@ -1286,11 +1663,11 @@ func collectURLs(domainsFile, outputFile string) {
 	urlFiles := []string{katanaOut}
 	var paramFiles []string
 
-	// katana — run to completion, no wall-clock timeout. Depth/concurrency/rate
+	// katana — capped by -max-phase-time. Depth/concurrency/rate
 	// are still capped so the crawl converges, but katana finishes on its own
 	// instead of being killed partway through (timeout(0) disables the backstop).
 	logInfo(green("(+) Collecting all URLs (katana)"))
-	if err := runInherit(0, "katana",
+	if err := runInherit(phaseTimeout, "katana",
 		"-list", subdomainsFile,
 		"-d", "3", // crawl depth (was 5 — never converged)
 		"-jc",
@@ -1369,14 +1746,14 @@ func collectURLs(domainsFile, outputFile string) {
 				results <- urlCollectResult{"urls", ""}
 				return
 			}
-			// Run waymore to completion per domain — no timeout.
+			// One -max-phase-time budget per domain.
 			for _, domain := range domains {
 				tmp, err := os.CreateTemp("", "waymore-*.txt")
 				if err != nil {
 					continue
 				}
 				tmp.Close()
-				if _, _, err := run(0, "waymore", "-i", domain, "-mode", "U", "-oU", tmp.Name()); err != nil {
+				if _, _, err := run(phaseTimeout, "waymore", "-i", domain, "-mode", "U", "-oU", tmp.Name()); err != nil {
 					logDebug("waymore failed for " + domain + ": " + err.Error())
 				}
 				// Stream the per-domain file into the aggregate — never load it
@@ -1408,12 +1785,18 @@ func collectURLs(domainsFile, outputFile string) {
 			}
 			defer os.RemoveAll(tmpDir)
 
-			// Run paramspider to completion — no timeout.
+			// Capped by -max-phase-time; whatever landed in results/ is still used.
 			cmd := exec.Command("paramspider", "-l", subdomainsFile)
 			cmd.Dir = tmpDir
 			cmd.Stdout = io.Discard
 			cmd.Stderr = io.Discard
-			cmd.Run()
+			if err := cmd.Start(); err == nil {
+				done := make(chan error, 1)
+				go func() { done <- cmd.Wait() }()
+				if err := waitOrKill(cmd, done, phaseTimeout); err != nil {
+					logWarn(red("(-) paramspider: " + err.Error() + " (using partial output)"))
+				}
+			}
 
 			paramOut := filepath.Join(urlsDir, ".paramspider.txt")
 			resultsDir := filepath.Join(tmpDir, "results")
@@ -1462,6 +1845,22 @@ func collectURLs(domainsFile, outputFile string) {
 
 	if fileExistsNonEmpty(allURLs) {
 		if toolInPath("gf") {
+			listed, _, _ := run(30*time.Second, "gf", "-list")
+			installed := make(map[string]bool)
+			for _, p := range strings.Fields(string(listed)) {
+				installed[p] = true
+			}
+			var missing []string
+			for _, p := range gfPatterns {
+				if !installed[p] {
+					missing = append(missing, p)
+				}
+			}
+			if len(missing) > 0 {
+				// Without these, XSS/LFI/redirect testing silently gets no input.
+				logWarn(red("(-) gf patterns missing: " + strings.Join(missing, ", ") +
+					" — install them into ~/.gf (install.sh does this)"))
+			}
 			var wg sync.WaitGroup
 			for _, pattern := range gfPatterns {
 				pattern := pattern
@@ -1532,7 +1931,7 @@ func extractJSFiles(outputFile string) {
 		logWarn(red("(-) all-urls.txt missing or empty, skipping JS extraction"))
 		return
 	}
-	filterURLsByRegex(allURLs, `\.(js|json)($|\?)`, jsOutput)
+	filterURLsByRegex(allURLs, `\.(js|json)$`, jsOutput)
 	logInfo(green("[+] Completed: JS files saved to " + jsOutput))
 }
 
@@ -1544,7 +1943,7 @@ func extractDocuments(outputFile string) {
 		logWarn(red("(-) all-urls.txt missing or empty, skipping document extraction"))
 		return
 	}
-	pat := `\.(xls|xml|xlsx|json|pdf|sql|doc|docx|pptx|txt|zip|tar\.gz|tgz|bak|7z|rar)($|\?)`
+	pat := `\.(xlsx?|xml|json|pdf|sql|docx?|pptx|txt|zip|tar\.gz|tgz|bak|7z|rar)$`
 	filterURLsByRegex(allURLs, pat, leakedDocs)
 	logInfo(green("[+] Completed: Sensitive documents saved to " + leakedDocs))
 }
@@ -1580,11 +1979,17 @@ func pipelineCollect(domInput []byte, outputFile, toolName, pipeCmd, outBasename
 	toolOut := filepath.Join(outputFile, "urls", outBasename)
 	shellCmd := fmt.Sprintf("cat %s | %s | anew %s",
 		shQuote(tmp.Name()), pipeCmd, shQuote(toolOut))
-	// Run to completion — no timeout.
+	// Capped by -max-phase-time; anew writes incrementally, so partial output is kept.
 	cmd := exec.Command("bash", "-c", shellCmd)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		logDebug(toolName + " pipeline failed to start: " + err.Error())
+		return ""
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	if err := waitOrKill(cmd, done, phaseTimeout); err != nil {
 		logDebug(toolName + " pipeline exit: " + err.Error())
 	}
 	if !fileExistsNonEmpty(toolOut) {
@@ -1619,8 +2024,16 @@ func ensureGauConfig() {
 // mergeSortUnique merges the per-tool files into dest with `sort -u`, which
 // streams and spills to disk (via -T) rather than buffering everything in RAM —
 // this is what keeps large runs from being OOM-Killed. Falls back to a streaming
-// anew per file if the `sort` binary is unavailable.
+// anew per file if the `sort` binary is unavailable. The per-tool source files
+// are deleted afterwards.
 func mergeSortUnique(dest string, sources []string, tmpDir string) {
+	defer func() {
+		for _, s := range sources {
+			if s != "" && s != dest {
+				os.Remove(s)
+			}
+		}
+	}()
 	var inputs []string
 	for _, s := range sources {
 		if s != "" && fileExistsNonEmpty(s) {
@@ -1644,6 +2057,9 @@ func mergeSortUnique(dest string, sources []string, tmpDir string) {
 
 	args := append([]string{"-u", "-T", tmpDir}, inputs...)
 	cmd := exec.Command("sort", args...)
+	// LC_ALL=C: byte-wise compare is much faster and never treats two distinct
+	// URLs as equal.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := os.Create(tmpName)
 	if err != nil {
 		os.Remove(tmpName)
@@ -1862,11 +2278,20 @@ type NucleiRunner struct {
 	rateLimit   int
 	bulkSize    int
 	concurrency int
+	updated     bool
 }
 
 func (n *NucleiRunner) updateTemplates() {
+	if n.updated {
+		return
+	}
+	n.updated = true
 	logInfo(green("(+) Updating nuclei templates"))
 	run(2*time.Minute, "nuclei", "-update-templates", "-silent")
+}
+
+func (n *NucleiRunner) rateArgs() []string {
+	return []string{"-rl", fmt.Sprint(n.rateLimit), "-bs", fmt.Sprint(n.bulkSize), "-c", fmt.Sprint(n.concurrency)}
 }
 
 func (n *NucleiRunner) basicNuclei() {
@@ -1879,15 +2304,12 @@ func (n *NucleiRunner) basicNuclei() {
 	}
 	n.updateTemplates()
 	logInfo(green("(+) Nuclei active scanning"))
-	_, stderr, err := run(60*time.Minute, "nuclei",
+	_, stderr, err := run(60*time.Minute, "nuclei", append([]string{
 		"-l", hosts, "-o", out,
 		"-severity", "critical,high,medium",
 		"-tags", "exposure,misconfiguration,default-login,takeover,cve,exposed-panels,network,token-spray",
 		"-retries", "2",
-		"-rl", fmt.Sprint(n.rateLimit),
-		"-bs", fmt.Sprint(n.bulkSize),
-		"-c", fmt.Sprint(n.concurrency),
-	)
+	}, n.rateArgs()...)...)
 	if err != nil {
 		logWarn(red("(-) nuclei: " + err.Error()))
 		if len(stderr) > 0 {
@@ -1904,9 +2326,11 @@ func (n *NucleiRunner) dastNuclei() {
 		logWarn(red("(-) No URLs file for Nuclei DAST, skipping"))
 		return
 	}
+	n.updateTemplates()
 	logInfo(green("(+) Nuclei DAST active scanning"))
-	data, _ := os.ReadFile(urls)
-	_, stderr, err := runWithStdin(60*time.Minute, data, "nuclei", "--dast", "-o", out)
+	// -l instead of piping the file through memory: all-urls.txt can be huge.
+	_, stderr, err := run(60*time.Minute, "nuclei",
+		append([]string{"-l", urls, "-dast", "-o", out}, n.rateArgs()...)...)
 	if err != nil {
 		logWarn(red("(-) nuclei DAST: " + err.Error()))
 		if len(stderr) > 0 {
@@ -2163,11 +2587,11 @@ func apiDiscover(outputFile, wordlist string) {
 	if toolInPath("kr") {
 		logInfo(green("(+) Running API discovery with kiterunner"))
 		args := []string{"scan", hostsFile}
-		if wordlist != "" {
-			if _, err := os.Stat(wordlist); err == nil {
-				args = append(args, "-w", wordlist)
-			}
+		if _, err := os.Stat(wordlist); wordlist != "" && err == nil {
+			args = append(args, "-w", wordlist)
 		} else {
+			// Also covers a wordlist path that doesn't exist, which previously
+			// left kr with no routes at all.
 			args = append(args, "-A=apiroutes-210228:20000")
 		}
 		stdout, stderr, err := run(30*time.Minute, "kr", args...)
@@ -2280,25 +2704,93 @@ func openRedirectScan(outputFile string) {
 		logWarn(red("(-) No URL file for openredirex, skipping"))
 		return
 	}
-	logInfo(green("(+) Testing open redirects with openredirex"))
-	stdout, _, err := run(30*time.Minute, "openredirex", "-l", src)
-	if err != nil {
-		logWarn(red("(-) openredirex: " + err.Error()))
+	// One URL per endpoint + parameter-name set; openredirex itself swaps every
+	// parameter value for each of its payloads.
+	lines, _ := readLines(src)
+	seen := make(map[string]bool)
+	var input bytes.Buffer
+	for _, raw := range lines {
+		u, err := url.Parse(raw)
+		if err != nil || u.RawQuery == "" {
+			continue
+		}
+		var names []string
+		for k := range u.Query() {
+			names = append(names, k)
+		}
+		if len(names) == 0 {
+			continue
+		}
+		sort.Strings(names)
+		key := strings.ToLower(u.Host) + u.Path + "?" + strings.Join(names, "&")
+		if !seen[key] {
+			seen[key] = true
+			input.WriteString(raw + "\n")
+		}
+	}
+	if len(seen) == 0 {
+		logInfo(skyBlue("(-) No parameterised URLs for openredirex, skipping"))
 		return
 	}
-	if len(bytes.TrimSpace(stdout)) > 0 {
-		os.WriteFile(out, stdout, 0644)
-		hits := 0
-		for _, l := range strings.Split(string(stdout), "\n") {
-			if strings.TrimSpace(l) != "" {
-				hits++
+	logInfo(green(fmt.Sprintf("(+) Testing open redirects with openredirex (%d endpoint(s))", len(seen))))
+	// openredirex reads URLs on stdin; it has no -l flag.
+	stdout, stderr, err := runWithStdin(30*time.Minute, input.Bytes(), "openredirex")
+	if err != nil {
+		logWarn(red("(-) openredirex failed: " + err.Error()))
+		if len(stderr) > 0 {
+			logDebug("openredirex stderr: " + string(stderr))
+		}
+		return
+	}
+
+	// openredirex prints every redirect it sees; keep only chains that actually
+	// reach a payload host from a different origin.
+	var hits []string
+	for _, line := range strings.Split(ansiRe.ReplaceAllString(string(stdout), ""), "\n") {
+		line = strings.TrimSpace(line)
+		tested, chain, ok := strings.Cut(line, " redirects to ")
+		if !ok {
+			continue
+		}
+		if _, after, found := strings.Cut(tested, "] "); found {
+			tested = after
+		}
+		if isRedirectPayloadHost(tested) {
+			continue
+		}
+		hops := strings.Split(chain, " --> ")
+		for _, hop := range hops[1:] {
+			if isRedirectPayloadHost(hop) {
+				hits = append(hits, line)
+				break
 			}
 		}
-		logInfo(red(fmt.Sprintf("[!] openredirex: %d open redirect(s) → %s", hits, out)))
+	}
+	if len(hits) > 0 {
+		os.WriteFile(out, []byte(strings.Join(hits, "\n")+"\n"), 0644)
+		logInfo(red(fmt.Sprintf("[!] openredirex: %d open redirect(s) → %s", len(hits), out)))
 	} else {
 		logInfo(green("(+) openredirex: no open redirects found"))
 	}
 	fmt.Println("\n" + skyBlue(strings.Repeat("=", 40)) + "\n")
+}
+
+var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// isRedirectPayloadHost reports whether rawURL points at one of the hosts
+// openredirex's built-in payloads redirect to.
+func isRedirectPayloadHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, h := range []string{"example.com", "google.com"} {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
 }
 
 // ─── SecretScanner ───────────────────────────────────────────────────────────
@@ -2468,10 +2960,8 @@ var lfiSuccessSignatures = []string{
 	// PHP source
 	"<?php",
 	"<?=",
-	// expect://id output
-	"uid=",
-	"gid=",
-	"groups=",
+	// expect://id output, e.g. "uid=33(www-data) gid=33(www-data)"
+	") gid=",
 	// /proc
 	"PATH=/",
 	"Linux version",
@@ -2496,6 +2986,7 @@ const (
 type lfiBaseline struct {
 	status int
 	length int
+	body   []byte
 	err    error
 }
 
@@ -2533,21 +3024,40 @@ func targetParams(qs url.Values) []string {
 	return out
 }
 
-// fetchBaseline replaces `param` with a benign marker and records status+length.
-func fetchBaseline(client *http.Client, rawURL, param string) *lfiBaseline {
+// withParam sets param to rawValue verbatim. url.Values.Encode() would
+// re-encode the payload (%2F -> %252F, %00 -> %2500), breaking every encoded
+// variant.
+func withParam(rawURL, param, rawValue string) (string, error) {
 	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	qs := u.Query()
+	keys := make([]string, 0, len(qs))
+	for k := range qs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k == param {
+			parts = append(parts, url.QueryEscape(k)+"="+rawValue)
+		} else {
+			parts = append(parts, url.Values{k: qs[k]}.Encode())
+		}
+	}
+	u.RawQuery = strings.Join(parts, "&")
+	return u.String(), nil
+}
+
+// fetchBaseline replaces `param` with a benign marker and records the response.
+func fetchBaseline(client *http.Client, rawURL, param string) *lfiBaseline {
+	probe, err := withParam(rawURL, param, lfiBaselineMarker)
 	if err != nil {
 		return &lfiBaseline{err: err}
 	}
-	qs := u.Query()
-	newQS := url.Values{}
-	for k, v := range qs {
-		newQS[k] = v
-	}
-	newQS.Set(param, lfiBaselineMarker)
-	u.RawQuery = newQS.Encode()
 
-	req, err := http.NewRequest("GET", u.String(), nil)
+	req, err := http.NewRequest("GET", probe, nil)
 	if err != nil {
 		return &lfiBaseline{err: err}
 	}
@@ -2558,7 +3068,7 @@ func fetchBaseline(client *http.Client, rawURL, param string) *lfiBaseline {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, lfiMaxBodyBytes))
-	return &lfiBaseline{status: resp.StatusCode, length: len(body)}
+	return &lfiBaseline{status: resp.StatusCode, length: len(body), body: body}
 }
 
 // snippetAround returns a window of context around the first occurrence of sig.
@@ -2655,18 +3165,10 @@ func safeHostFragment(rawURL string) string {
 // injectAndCheck sends one (url, param, payload) request and returns a hit if
 // either a signature matches OR the response diverges meaningfully from the baseline.
 func injectAndCheck(client *http.Client, rawURL, param, payload string, baseline *lfiBaseline, outputDir string) *lfiHit {
-	u, err := url.Parse(rawURL)
+	injected, err := withParam(rawURL, param, payload)
 	if err != nil {
 		return nil
 	}
-	qs := u.Query()
-	newQS := url.Values{}
-	for k, v := range qs {
-		newQS[k] = v
-	}
-	newQS.Set(param, payload)
-	u.RawQuery = newQS.Encode()
-	injected := u.String()
 
 	req, err := http.NewRequest("GET", injected, nil)
 	if err != nil {
@@ -2703,9 +3205,14 @@ func injectAndCheck(client *http.Client, rawURL, param, payload string, baseline
 		}
 	}
 
-	// 2) Signature match (high confidence)
+	// 2) Signature match (high confidence). Ignore signatures the page already
+	// contains without the payload (docs pages showing /bin/bash, etc).
+	var baselineBody []byte
+	if baseline != nil {
+		baselineBody = baseline.body
+	}
 	for _, sig := range lfiSuccessSignatures {
-		if bytes.Contains(body, []byte(sig)) {
+		if bytes.Contains(body, []byte(sig)) && !bytes.Contains(baselineBody, []byte(sig)) {
 			hit.Method = "signature"
 			hit.Confidence = "high"
 			hit.Signature = sig
@@ -2790,7 +3297,27 @@ func lfiScan(outputFile string, threads, reqTimeout int) {
 		logWarn(red("(-) LFI scanner: " + lfiURLsFile + " not found — run URL collection first"))
 		return
 	}
-	urls, _ := readLines(lfiURLsFile)
+	// Dedupe by endpoint + param names: gf output often holds thousands of copies
+	// of one endpoint differing only in values, each costing len(lfiPayloads)
+	// requests per param.
+	candidates, _ := readLines(lfiURLsFile)
+	seen := make(map[string]bool)
+	var urls []string
+	for _, raw := range candidates {
+		key := raw
+		if u, err := url.Parse(raw); err == nil {
+			var names []string
+			for k := range u.Query() {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			key = strings.ToLower(u.Host) + u.Path + "?" + strings.Join(names, "&")
+		}
+		if !seen[key] {
+			seen[key] = true
+			urls = append(urls, raw)
+		}
+	}
 	if len(urls) == 0 {
 		logInfo(green("(+) LFI scanner: no candidate URLs to test"))
 		return
@@ -2915,7 +3442,8 @@ func (n *Notifier) notifyTelegram(message string) {
 	})
 	resp, err := n.client.Post(apiURL, "application/json", bytes.NewReader(payload))
 	if err != nil {
-		logWarn("Telegram notify failed: " + err.Error())
+		// The error embeds the request URL, which contains the bot token.
+		logWarn("Telegram notify failed: " + strings.ReplaceAll(err.Error(), n.telegramToken, "***"))
 		return
 	}
 	defer resp.Body.Close()
@@ -3006,6 +3534,7 @@ func generateSummary(outputFile, domainsFile string) {
 		"domains_file":        domainsFile,
 		"subdomains_found":    countLines(filepath.Join(outputFile, "hosts", "subs.txt")),
 		"alive_hosts":         countLines(filepath.Join(outputFile, "hosts", "alive-hosts.txt")),
+		"cnames":              countLines(filepath.Join(outputFile, "hosts", "cnames.txt")),
 		"total_urls":          countLines(filepath.Join(outputFile, "urls", "all-urls.txt")),
 		"js_files":            countLines(filepath.Join(outputFile, "urls", "js-files.txt")),
 		"leaked_docs":         countLines(filepath.Join(outputFile, "urls", "leaked-docs.txt")),
@@ -3029,18 +3558,21 @@ func generateSummary(outputFile, domainsFile string) {
 
 	findings := map[string]int{}
 	for name, path := range map[string]string{
-		"nuclei":         filepath.Join(outputFile, "vuln", "nuclei-output.txt"),
-		"nuclei_dast":    filepath.Join(outputFile, "vuln", "nuclei-dast-output.txt"),
-		"dalfox_xss":     filepath.Join(outputFile, "vuln", "dalfox-xss.txt"),
-		"open_redirects": filepath.Join(outputFile, "vuln", "open-redirects.txt"),
-		"cors":           filepath.Join(outputFile, "vuln", "cors.txt"),
-		"crlf":           filepath.Join(outputFile, "vuln", "crlf.txt"),
-		"secrets":        filepath.Join(outputFile, "vuln", "secrets.txt"),
-		"403_bypass":     filepath.Join(outputFile, "vuln", "403-bypass.txt"),
-		"lfi_urls":       filepath.Join(outputFile, "vuln", "lfi-urls.txt"),
-		"ffuf":           filepath.Join(outputFile, "vuln", "ffuf-output.txt"),
-		"api_endpoints":  filepath.Join(outputFile, "vuln", "api-endpoints.txt"),
-		"waf":            filepath.Join(outputFile, "vuln", "waf.txt"),
+		"nuclei":              filepath.Join(outputFile, "vuln", "nuclei-output.txt"),
+		"nuclei_dast":         filepath.Join(outputFile, "vuln", "nuclei-dast-output.txt"),
+		"dalfox_xss":          filepath.Join(outputFile, "vuln", "dalfox-xss.txt"),
+		"open_redirects":      filepath.Join(outputFile, "vuln", "open-redirects.txt"),
+		"cors":                filepath.Join(outputFile, "vuln", "cors.txt"),
+		"crlf":                filepath.Join(outputFile, "vuln", "crlf.txt"),
+		"secrets":             filepath.Join(outputFile, "vuln", "secrets.txt"),
+		"403_bypass":          filepath.Join(outputFile, "vuln", "403-bypass.txt"),
+		"lfi":                 filepath.Join(outputFile, "vuln", "lfi-traversal.txt"),
+		"jsluice_secrets":     filepath.Join(outputFile, "urls", "jsluice-secrets.txt"),
+		"depfusion_claimable": filepath.Join(outputFile, "urls", "depfusion", "claimable.txt"),
+		"aws_extractor":       filepath.Join(outputFile, "vuln", "aws-extractor.txt"),
+		"ffuf":                filepath.Join(outputFile, "vuln", "ffuf-output.txt"),
+		"api_endpoints":       filepath.Join(outputFile, "vuln", "api-endpoints.txt"),
+		"waf":                 filepath.Join(outputFile, "vuln", "waf.txt"),
 	} {
 		if c := countLines(path); c > 0 {
 			findings[name] = c
@@ -3060,22 +3592,26 @@ func generateSummary(outputFile, domainsFile string) {
 
 // ─── Phase runner ─────────────────────────────────────────────────────────────
 
-func runPhase(state *ScanState, name string, fn func()) {
-	if state != nil && state.isDone(name) {
+// runPhase runs fn unless --resume says it's done. It reports whether fn
+// panicked; a panicked phase is not marked done, so --resume retries it.
+func runPhase(state *ScanState, name string, fn func()) (failed bool) {
+	if aborted() {
+		logWarn(red("(!) Skipping phase " + name + " — scan aborted"))
+		return true
+	}
+	if state.isDone(name) {
 		logInfo(skyBlue("(i) Skipping completed phase: " + name))
-		return
+		return false
 	}
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				logError(red(fmt.Sprintf("Failed during phase %s: %v", name, r)))
-			}
-		}()
-		fn()
+	defer func() {
+		if r := recover(); r != nil {
+			logError(red(fmt.Sprintf("Failed during phase %s: %v", name, r)))
+			failed = true
+		}
 	}()
-	if state != nil {
-		state.markDone(name)
-	}
+	fn()
+	state.markDone(name)
+	return false
 }
 
 // ─── CLI flags ────────────────────────────────────────────────────────────────
@@ -3110,6 +3646,10 @@ type Args struct {
 	screenshot  bool
 	params      bool
 	lfi         bool
+
+	maxPhaseTime time.Duration
+	maxOutputGB  float64
+	subsOnly     bool
 }
 
 func parseArgs() Args {
@@ -3149,6 +3689,14 @@ func parseArgs() Args {
 	flag.BoolVar(&a.screenshot, "screenshot", false, "Capture screenshots with gowitness")
 	flag.BoolVar(&a.params, "params", false, "Discover hidden parameters with arjun")
 	flag.BoolVar(&a.lfi, "lfi", false, "Test LFI/path-traversal payloads")
+	flag.DurationVar(&a.maxPhaseTime, "max-phase-time", defaultPhaseTimeout,
+		"Wall-clock cap per external tool invocation, e.g. 90m or 2h (0 = no limit)")
+	flag.Float64Var(&a.maxOutputGB, "max-output-gb", 0,
+		"Abort the scan if the output directory exceeds this many GB (0 = no limit)")
+	flag.BoolVar(&a.subsOnly, "subs-cnames", false,
+		"Collect subdomains and CNAMEs only, then exit (skips URLs, fuzzing and all vuln modules)")
+	// Same destination, so either spelling sets it and neither clears the other.
+	flag.BoolVar(&a.subsOnly, "subs-only", false, "Alias for -subs-cnames")
 	flag.Parse()
 	return a
 }
@@ -3225,26 +3773,36 @@ func main() {
 		}
 	}
 
-	// --single: write to temp file
-	var singleTmp string
-	if args.single != "" && args.domains == "" {
-		tmp, err := os.CreateTemp("", "falcon-single-*.txt")
-		if err != nil {
-			logError(red("Failed to create temp file: " + err.Error()))
-			return
-		}
-		tmp.WriteString(strings.TrimSpace(args.single) + "\n")
-		tmp.Close()
-		singleTmp = tmp.Name()
-		args.domains = singleTmp
-	}
-	defer func() {
-		if singleTmp != "" {
-			os.Remove(singleTmp)
-		}
-	}()
-
 	cfg := loadConfig(args.config)
+
+	// Resource limits. An explicitly passed flag always beats config.yaml.
+	setFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	phaseTimeout = args.maxPhaseTime
+	if !setFlags["max-phase-time"] {
+		if raw := strings.TrimSpace(cfg.Limits.MaxPhaseTime); raw != "" {
+			if d, err := time.ParseDuration(raw); err == nil {
+				phaseTimeout = d
+			} else {
+				logWarn(red("(!) limits.max_phase_time is not a duration like 2h: " + err.Error()))
+			}
+		}
+	}
+	outputGB := args.maxOutputGB
+	if !setFlags["max-output-gb"] && cfg.Limits.MaxOutputGB > 0 {
+		outputGB = cfg.Limits.MaxOutputGB
+	}
+	if outputGB > 0 {
+		outputSizeCap = int64(outputGB * gib)
+	}
+	if phaseTimeout > 0 {
+		logInfo(skyBlue("(i) Per-stage time cap: " + phaseTimeout.String()))
+	} else {
+		logWarn(red("(!) Per-stage time cap disabled — a slow stage can run forever"))
+	}
+	if outputSizeCap > 0 {
+		logInfo(skyBlue(fmt.Sprintf("(i) Output size cap: %.1f GB", outputGB)))
+	}
 
 	// Notifications config — env vars take priority
 	telegramToken := strings.TrimSpace(os.Getenv("TELEGRAM_TOKEN"))
@@ -3277,24 +3835,52 @@ func main() {
 	}
 
 	// Validate required args
-	if args.domains == "" || args.output == "" {
-		logError(red("Error: Both domains (-d) and output (-o) must be specified for scanning"))
+	if (args.domains == "" && args.single == "") || args.output == "" {
+		logError(red("Error: Both domains (-d or -s) and output (-o) must be specified for scanning"))
 		return
 	}
 
+	label := args.domains
+	var rawDomains []string
+	if args.domains != "" {
+		lines, err := readLines(args.domains)
+		if err != nil {
+			logError(red("(-) Could not read domains input '" + args.domains + "': " + err.Error()))
+			return
+		}
+		rawDomains = lines
+	} else {
+		label = args.single
+		rawDomains = []string{args.single}
+	}
+	hosts := normalizeDomains(rawDomains)
+	if len(hosts) == 0 {
+		logError(red("(-) No valid domains in input '" + label + "'"))
+		return
+	}
+	// Child tools get a normalized on-disk copy. This also makes `-d <(echo foo)`
+	// (/dev/fd/N), /dev/stdin and named pipes work: children can't open this
+	// process's file descriptors.
+	tmp, err := os.CreateTemp("", "falcon-domains-*.txt")
+	if err != nil {
+		logError(red("Failed to create temp file: " + err.Error()))
+		return
+	}
+	tmp.WriteString(strings.Join(hosts, "\n") + "\n")
+	tmp.Close()
+	defer os.Remove(tmp.Name())
+	logInfo(green(fmt.Sprintf("(+) %d target domain(s) loaded", len(hosts))))
+
 	outputFile := args.output
-	domainsFile := args.domains
+	domainsFile := tmp.Name()
 
 	os.MkdirAll(outputFile, 0755)
-
-	var state *ScanState
-	if args.resume {
-		state = newScanState(outputFile)
-	}
+	state := newScanState(outputFile, args.resume)
+	go watchOutputSize(outputFile)
 
 	startTime := time.Now().Format("2006-01-02 15:04:05")
 	pwd, _ := os.Getwd()
-	notifier.notify(fmt.Sprintf("(+) Scan for %s Started at %s\n Path:%s", domainsFile, startTime, pwd))
+	notifier.notify(fmt.Sprintf("(+) Scan for %s Started at %s\n Path:%s", label, startTime, pwd))
 
 	// ── Core phases ───────────────────────────────────────────────────────────
 
@@ -3309,6 +3895,38 @@ func main() {
 		sc.probe()
 		notifier.notify("(+) Subdomain collection completed")
 	})
+
+	// -subs-only stops here: subdomains (above) plus CNAMEs, nothing else. It
+	// reuses the very same phases a full scan runs, under the same names, so
+	// -resume carries over in either direction.
+	if args.subsOnly {
+		runPhase(state, "cnames", func() {
+			getCNAME(outputFile)
+			notifier.notify("(+) CNAME collection completed")
+		})
+
+		hostsDir := filepath.Join(outputFile, "hosts")
+		subs := countLines(filepath.Join(hostsDir, "subs.txt"))
+		if all := countLines(filepath.Join(hostsDir, "subs-all.txt")); all > subs {
+			// dnsx trimmed subs.txt to what resolves; subs-all.txt keeps the rest.
+			logInfo(green(fmt.Sprintf("(+) Subdomains: %d resolved of %d found", subs, all)))
+		} else {
+			logInfo(green(fmt.Sprintf("(+) Subdomains: %d", subs)))
+		}
+		logInfo(green(fmt.Sprintf("(+) Alive hosts: %d",
+			countLines(filepath.Join(hostsDir, "alive-hosts.txt")))))
+		logInfo(green(fmt.Sprintf("(+) CNAMEs: %d",
+			countLines(filepath.Join(hostsDir, "cnames.txt")))))
+
+		// Deliberately no cleanupOutput here: it prunes the empty urls/, vuln/
+		// and screenshots/ trees, and the "dirs" phase is already checkpointed,
+		// so a later `-resume` full scan would skip recreating them.
+		generateSummary(outputFile, label)
+		fmt.Print(doneBanner)
+		notifier.notify("(+) Subdomain + CNAME collection completed")
+		logInfo("Subdomain + CNAME collection completed")
+		return
+	}
 
 	runPhase(state, "email", func() {
 		lines, _ := readLines(domainsFile)
@@ -3503,20 +4121,14 @@ func main() {
 	}
 
 	for _, mod := range optionalModules {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					logError(red(fmt.Sprintf("Failed during module %s: %v", mod.name, r)))
-					notifier.notify(fmt.Sprintf("(-) %s failed", mod.name))
-				}
-			}()
-			runPhase(state, mod.name, mod.fn)
-		}()
+		if runPhase(state, mod.name, mod.fn) {
+			notifier.notify(fmt.Sprintf("(-) %s failed", mod.name))
+		}
 	}
 
 	// ── Finalize ──────────────────────────────────────────────────────────────
 
-	generateSummary(outputFile, domainsFile)
+	generateSummary(outputFile, label)
 
 	if cfg.Cleanup.Enabled {
 		cleanupOutput(outputFile, cfg.Cleanup.RemoveEmptyFiles, cfg.Cleanup.RemoveEmptyDirs)
