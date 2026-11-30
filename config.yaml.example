@@ -1,0 +1,59 @@
+# FalconHunter configuration — copy to config.yaml and edit.
+#
+#   cp config.yaml.example config.yaml
+#
+# config.yaml is gitignored because it holds live webhooks and tokens.
+# Every value here is optional; anything you leave out falls back to the
+# built-in default shown in the comment.
+#
+# Notification credentials can also come from the environment, which takes
+# priority over this file: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID,
+# DISCORD_WEBHOOK_URL, SLACK_WEBHOOK_URL. Prefer env vars on shared machines.
+
+telegram:
+  token: ""
+  chat_id: ""
+
+discord:
+  webhook_url: ""
+
+slack:
+  webhook_url: ""
+
+# Resource limits (Go binary only).
+limits:
+  # Wall-clock cap on any single external tool run — subfinder, httpx, katana,
+  # waymore, paramspider, aws_extractor and the cat|tool|anew pipelines. Without
+  # it one slow target stalls the scan forever. 0 disables the cap.
+  max_phase_time: "2h"
+  # Abort the scan if the output directory grows past this many GB. Catches a
+  # crawl that is filling the volume. 0 (the default) disables the check.
+  max_output_gb: 0
+
+# Delete empty result files/directories at the end of a scan.
+cleanup:
+  enabled: true
+  remove_empty_files: true
+  remove_empty_dirs: true
+
+nuclei:
+  rate_limit: 150
+  bulk_size: 25
+  concurrency: 10
+
+ffuf:
+  wordlist: ""        # required for -ffuf
+  threads: 40
+  timeout: 10
+  match_codes: "200,204,301,302,307,401,403"
+
+dirsearch:
+  wordlist: ""        # required for -dirsearch
+  threads: 25
+  extensions: "php,html,js,txt,json,xml,bak,zip"
+
+api_discovery:
+  wordlist: ""        # required for -api
+
+# How many optional modules run at once (python3 main.py only; 1 = sequential).
+max_parallel_modules: 4
