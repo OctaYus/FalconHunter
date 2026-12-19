@@ -138,6 +138,10 @@ _setup_goenv() {
 declare -A GO_TOOLS=(
   [subfinder]="github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"
   [httpx]="github.com/projectdiscovery/httpx/cmd/httpx@latest"
+  # Not optional in practice: without dnsx the subdomains phase keeps the raw
+  # passive list unresolved, and the cnames phase drops to cnfinder, which
+  # reports only the end of a CNAME chain.
+  [dnsx]="github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
   [nuclei]="github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
   [katana]="github.com/projectdiscovery/katana/cmd/katana@latest"
   [ffuf]="github.com/ffuf/ffuf/v2@latest"
